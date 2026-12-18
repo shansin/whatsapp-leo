@@ -24,6 +24,8 @@ class ReceivedMessage:
     quoted_message_id: str
     quoted_message_sender: str
     quoted_message_content: str
+    # Shared by every photo and video sent as one album.
+    album_id: str = ""
 
     @classmethod
     def from_dict(cls, data: dict) -> "ReceivedMessage":
@@ -44,6 +46,7 @@ class ReceivedMessage:
             quoted_message_id=data.get("quoted_message_id", ""),
             quoted_message_sender=data.get("quoted_message_sender", ""),
             quoted_message_content=data.get("quoted_message_content", ""),
+            album_id=data.get("album_id", ""),
         )
 
 

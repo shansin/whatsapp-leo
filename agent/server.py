@@ -6,7 +6,7 @@ import asyncio
 import orjson
 
 from config import SOCKET_PATH, MAX_MESSAGE_SIZE, prewarm_whisper
-from message_handler import process_message
+from message_handler import process_message, resume_hem
 from briefing_executor import execute_briefing_prompt
 from logging_setup import logger
 from whatsapp import send_message as whatsapp_send_message
@@ -105,6 +105,8 @@ async def main():
 
     # Initialise hook FIFOs (no-op if IS_HOOK_ENABLED is false)
     init_hooks()
+
+    asyncio.create_task(resume_hem())
 
     server = await asyncio.start_unix_server(handle_client, path=SOCKET_PATH)
     # 0666 let any local user post a message with a spoofed phone_number from

@@ -57,6 +57,7 @@ from command_handlers import (
     handle_tz_command,
 )
 from reminder import validate_reminder_time, store_reminder
+import hem
 from hooks import match_hook, match_hook_session_command, write_to_hook, start_hook_session, stop_hook_session, get_hook_session
 from logging_setup import logger
 
@@ -622,6 +623,28 @@ async def _respond(message: ReceivedMessage, quoted_media_type: str) -> None:
             logger.error(f"Could not deliver error reply: {reply_error}")
 
 
+def _hem_helpers() -> dict:
+    """What #hem borrows from this pipeline."""
+
+    async def transcribe(path: str) -> str | None:
+        try:
+            return await asyncio.to_thread(_transcribe_audio, path)
+        except Exception as e:
+            logger.error(f"Failed to transcribe audio {path}: {e}", exc_info=True)
+            return None
+
+    return {
+        "transcribe": transcribe,
+        "encode_image": lambda path: _encode_image_b64(_load_and_resize_image(path)),
+        "typing": typing,
+    }
+
+
+async def resume_hem() -> None:
+    """Finish any #hem the last process was in the middle of."""
+    await hem.resume(_enrich_quoted, **_hem_helpers())
+
+
 async def process_message(data: dict):
     """Route one inbound WhatsApp message."""
     if logger.isEnabledFor(10):  # logging.DEBUG
@@ -634,6 +657,13 @@ async def process_message(data: dict):
     if is_own_output(message):
         logger.debug(f"Ignoring own output {message.id} in {message.chat_jid}")
         return
+
+    # Before hooks: a running hook session must not swallow a #hem.
+    hem.note_album(message)
+    if hem.match_hem(message.content) is not None:
+        quoted_media_type = await _enrich_quoted(message)
+        if await hem.handle(message, quoted_type=quoted_media_type, **_hem_helpers()):
+            return
 
     if await _handle_hook_commands(message):
         return

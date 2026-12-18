@@ -662,7 +662,16 @@ pull Garmin data, look at images, and listen to voice notes.
 
 async def handle_help_command(message: ReceivedMessage, hook_names=()):
     """Handle #help — list every command."""
+    from hem import HEM_ENABLED
+
     text = HELP_TEXT
+    if HEM_ENABLED:
+        text += (
+            "\n*🪽 Hem* — the bigger agent, for real work\n"
+            "• `#hem <request>` — one request, one answer, no follow-ups\n"
+            "• Caption a photo, video or file with it, or reply to any message "
+            "(voice notes too) with it\n"
+        )
     if hook_names:
         hooks = "\n".join(f"• `#{name} <message>`" for name in hook_names)
         text += f"\n*🪝 Hooks*\n{hooks}\n• `#<hook> #start` / `#<hook> #stop` for a session\n"

@@ -90,6 +90,17 @@ Communication between the two processes uses **Unix domain sockets** (paths conf
 - **Session mode** — `#hook-name #start` enters a persistent session where all subsequent messages from that chat are forwarded to the hook (no prefix needed). `#hook-name #stop` ends the session and resumes normal Leo processing
 - Example hooks: `claude`, `claude-session`
 
+### 🪽 #hem (Hermes Agent on another machine)
+
+`#hem <request>` hands one message to [Hermes Agent](https://github.com/NousResearch/hermes-agent) on another machine and sends back one answer, quoting the message.
+
+- **One request, one session, one reply.** No follow-ups; another `#hem` starts fresh. Approvals are refused automatically, and the reply says what was not done.
+- **Only a message starting with `#hem` leaves this machine**, with what it points at: its attachments, the rest of its album, and the message it replies to. Same `ALLOWED_SENDERS` as Leo.
+- **Photos, videos, voice notes and files** go along, as a caption (`#hem summarise this`) or by replying to one with `#hem`. Files and voice notes can come back.
+- **Runs once.** Each request is kept in `store/hem.db` until it is answered, so a restart picks it up. It is told to wrap up at 17 minutes and stopped at 20.
+
+It needs a passwordless SSH login to the other machine, and Hermes' API server enabled there on its loopback (`API_SERVER_ENABLED=true`, `API_SERVER_KEY` in `~/.hermes/.env`). Everything travels over that login, so no port is opened and the API key is never stored here. Files are kept there under `~/hermes-session-dir/whatsapp/`. It does not use the hooks' named pipes, which cannot say which message a reply belongs to.
+
 ### 🧪 Test Mode
 - Local **Gradio** chat UI at `http://127.0.0.1:7860` that bypasses the WhatsApp bridge
 - Model selector to hot-swap Ollama models at runtime
@@ -403,6 +414,11 @@ Every value can be changed later by editing `.env` directly.
 | `REQUIRE_WRITE_CONFIRMATION` | Refuse write-capable tool calls until the user confirms in a reply | `false` |
 | `IS_HOOK_ENABLED` | Enable the hooks system | `false` |
 | `HOOKS` | Comma-separated hook names (e.g. `claude,claude-session`) | — |
+| `HEM_ENABLED` | Enable `#hem` | `false` |
+| `HEM_SSH_HOST` | SSH host that runs Hermes Agent | `sb-linux` |
+| `HEM_API_PORT` | Port of Hermes' API server on that host's loopback | `8642` |
+| `HEM_WRAP_UP_SECONDS` / `HEM_STOP_SECONDS` | When a run is told to finish, and when it is stopped | `1020` / `1200` |
+| `HEM_MAX_AGE_SECONDS` | A request older than this on arrival is not run | `900` |
 | `WORKSPACE_MCP_PATH` | Path to the Workspace MCP server `dist/index.js` | — |
 | `PLAYWRIGHT_ENABLED` | Enable Chrome browsing (privileged users only) | `false` |
 | `PLAYWRIGHT_BROWSER` | `chrome` \| `chromium` \| `msedge` \| `firefox` \| `webkit` | `chrome` |
@@ -538,6 +554,8 @@ Open `http://127.0.0.1:7860` for the Gradio chat UI.
 │   ├── briefing.py           # Briefing persistence, scheduling, cron parsing
 │   ├── briefing_executor.py  # Executes briefing prompts through AI pipeline
 │   ├── reminder.py           # One-shot & recurring reminder persistence/scheduler
+│   ├── hem.py                # #hem: one request to Hermes Agent, one answer
+│   ├── hem_link.py           # SSH connection to the machine Hermes runs on
 │   ├── hooks.py              # FIFO-based bidirectional hook system
 │   ├── instructions.py       # Loads and templates system prompts
 │   ├── instructions.txt      # System prompt sections
@@ -603,6 +621,7 @@ CI (`.github/workflows/ci.yml`) runs the same checks on push and PR.
 | `#model set <name>` / `#model vision <name>` | Switch the main or vision model live |
 | `#model reset` | Go back to the `MODEL_NAME` / `VISION_MODEL_NAME` defaults |
 | `#status` | Model in use, MCP health, uptime, recent errors |
+| `#hem <request>` | One request to Hermes Agent, one answer |
 | `#hook-name <message>` | Send message to a named hook |
 | `#hook-name #start` | Start a hook session — all messages forwarded to hook |
 | `#hook-name #stop` | End a hook session — resume normal Leo processing |
