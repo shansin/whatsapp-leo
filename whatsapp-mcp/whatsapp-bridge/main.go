@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -28,6 +29,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -245,6 +247,11 @@ func extractTextContent(msg *waProto.Message) string {
 			return caption
 		}
 	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		if caption := doc.GetCaption(); caption != "" {
+			return caption
+		}
+	}
 
 	return ""
 }
@@ -289,7 +296,34 @@ func extractQuotedMessage(msg *waProto.Message) (stanzaID string, participant st
 		}
 	}
 
+	// Path 4: document with caption that is itself a reply
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		if extractCtx(doc.GetContextInfo()) {
+			return stanzaID, participant, quotedText
+		}
+	}
+
 	return "", "", ""
+}
+
+// albumParentID returns the id shared by every photo and video sent as one
+// album, or "". Each arrives as a message of its own and only one carries the
+// caption, so this is the only thing that says they were sent together.
+func albumParentID(msg *waProto.Message) string {
+	assoc := msg.GetMessageContextInfo().GetMessageAssociation()
+	if assoc.GetAssociationType() != waE2E.MessageAssociation_MEDIA_ALBUM {
+		return ""
+	}
+	return assoc.GetParentMessageKey().GetID()
+}
+
+// documentMIME is the type a document is sent as. Without it WhatsApp shows a
+// nameless blob the phone offers no app for.
+func documentMIME(path string) string {
+	if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(path))); t != "" {
+		return t
+	}
+	return "application/octet-stream"
 }
 
 // SendMessageResponse represents the response for the send message API
@@ -392,8 +426,58 @@ func sendChatPresence(client *whatsmeow.Client, recipient string, state string, 
 	return true, fmt.Sprintf("Presence %s sent to %s", state, recipientJID.String())
 }
 
+// quotedMessage rebuilds a stored message for the quote above a reply.
+//
+// WhatsApp draws the quote from the copy the reply carries and never looks the
+// original up, so an empty copy is an empty box. Only the named chats are
+// searched: a quote must not show one conversation's words in another.
+func (store *MessageStore) quotedMessage(id string, chatJIDs ...string) *waProto.Message {
+	for _, chatJID := range chatJIDs {
+		var content, mediaType, filename, url, directPath string
+		var mediaKey, sha, encSHA []byte
+		var length uint64
+		err := store.db.QueryRow(
+			`SELECT COALESCE(content, ''), COALESCE(media_type, ''), COALESCE(filename, ''), COALESCE(url, ''),
+				COALESCE(direct_path, ''), media_key, file_sha256, file_enc_sha256, COALESCE(file_length, 0)
+			FROM messages WHERE id = ? AND chat_jid = ?`, id, chatJID,
+		).Scan(&content, &mediaType, &filename, &url, &directPath, &mediaKey, &sha, &encSHA, &length)
+		if err != nil {
+			continue
+		}
+		switch mediaType {
+		case "image":
+			return &waProto.Message{ImageMessage: &waProto.ImageMessage{
+				Caption: proto.String(content), Mimetype: proto.String("image/jpeg"),
+				URL: proto.String(url), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileSHA256: sha, FileEncSHA256: encSHA, FileLength: proto.Uint64(length),
+			}}
+		case "video":
+			return &waProto.Message{VideoMessage: &waProto.VideoMessage{
+				Caption: proto.String(content), Mimetype: proto.String("video/mp4"),
+				URL: proto.String(url), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileSHA256: sha, FileEncSHA256: encSHA, FileLength: proto.Uint64(length),
+			}}
+		case "audio":
+			return &waProto.Message{AudioMessage: &waProto.AudioMessage{
+				Mimetype: proto.String("audio/ogg; codecs=opus"), PTT: proto.Bool(true),
+				URL: proto.String(url), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileSHA256: sha, FileEncSHA256: encSHA, FileLength: proto.Uint64(length),
+			}}
+		case "document":
+			return &waProto.Message{DocumentMessage: &waProto.DocumentMessage{
+				Caption: proto.String(content), Mimetype: proto.String(documentMIME(filename)),
+				Title: proto.String(filename), FileName: proto.String(filename),
+				URL: proto.String(url), DirectPath: proto.String(directPath), MediaKey: mediaKey,
+				FileSHA256: sha, FileEncSHA256: encSHA, FileLength: proto.Uint64(length),
+			}}
+		}
+		return &waProto.Message{Conversation: proto.String(content)}
+	}
+	return &waProto.Message{Conversation: proto.String("")}
+}
+
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, replyTo string, replyToSender string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyTo string, replyToSender string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -404,6 +488,16 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	msg := &waProto.Message{}
+
+	// Media quotes the message it answers just as text does.
+	var quote *waProto.ContextInfo
+	if replyTo != "" {
+		quote = &waProto.ContextInfo{
+			StanzaID:      proto.String(replyTo),
+			Participant:   proto.String(replyToSender),
+			QuotedMessage: messageStore.quotedMessage(replyTo, recipient, recipientJID.String()),
+		}
+	}
 
 	// Check if we have media to send
 	if mediaPath != "" {
@@ -453,7 +547,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			mimeType = documentMIME(mediaPath)
 		}
 
 		// Upload media to WhatsApp servers
@@ -468,6 +562,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		switch mediaType {
 		case whatsmeow.MediaImage:
 			msg.ImageMessage = &waProto.ImageMessage{
+				ContextInfo:   quote,
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -496,6 +591,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 
 			msg.AudioMessage = &waProto.AudioMessage{
+				ContextInfo:   quote,
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
@@ -509,6 +605,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaVideo:
 			msg.VideoMessage = &waProto.VideoMessage{
+				ContextInfo:   quote,
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -520,7 +617,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				ContextInfo:   quote,
+				Title:         proto.String(filepath.Base(mediaPath)),
+				FileName:      proto.String(filepath.Base(mediaPath)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -535,12 +634,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		if replyTo != "" {
 			// Use ExtendedTextMessage with ContextInfo for reply/quote
 			msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
-				Text: proto.String(message),
-				ContextInfo: &waProto.ContextInfo{
-					StanzaID:      proto.String(replyTo),
-					Participant:   proto.String(replyToSender),
-					QuotedMessage: &waProto.Message{Conversation: proto.String("")},
-				},
+				Text:        proto.String(message),
+				ContextInfo: quote,
 			}
 		} else {
 			msg.Conversation = proto.String(message)
@@ -691,6 +786,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			"quoted_message_id":     quotedID,
 			"quoted_message_sender": quotedSender,
 			"quoted_message_content": quotedContent,
+			"album_id":               albumParentID(msg.Message),
 		}
 
 		jsonData, jsonErr := json.Marshal(messageData)
@@ -886,13 +982,16 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("not a media message")
 	}
 
-	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
-		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
+	// Generate a local path for the file
+	localPath, err = mediaPathFor(chatDir, messageID, filename)
+	if err != nil {
+		return false, "", "", "", err
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Saved before each message had a directory, and perhaps gone from WhatsApp since.
+	if old := filepath.Join(chatDir, filepath.Base(localPath)); hasSHA256(old, fileSHA256) {
+		localPath = old
+	}
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -963,12 +1062,42 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Save the downloaded media to file
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		return false, "", "", "", fmt.Errorf("failed to create media directory: %v", err)
+	}
 	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
 	return true, mediaType, filename, absPath, nil
+}
+
+// mediaPathFor is where a message's media is kept: a directory per message.
+//
+// A document keeps the name its sender gave it. Saved straight into the chat's
+// directory, a second "report.pdf" was answered with the first one, and a name
+// such as "../../.bashrc" was written wherever it pointed.
+func mediaPathFor(chatDir, messageID, filename string) (string, error) {
+	// Both separators: the sender may be on Windows.
+	base := filepath.Base(strings.ReplaceAll(filename, "\\", "/"))
+	id := filepath.Base(strings.ReplaceAll(messageID, "\\", "/"))
+	for _, part := range []string{base, id} {
+		if part == "" || part == "." || part == ".." || part == "/" || strings.ContainsRune(part, 0) {
+			return "", fmt.Errorf("unusable media name %q for message %q", filename, messageID)
+		}
+	}
+	return filepath.Join(chatDir, id, base), nil
+}
+
+// hasSHA256 reports whether path is a file with exactly these contents.
+func hasSHA256(path string, want []byte) bool {
+	data, err := os.ReadFile(path)
+	if err != nil || len(want) == 0 {
+		return false
+	}
+	got := sha256.Sum256(data)
+	return bytes.Equal(got[:], want)
 }
 
 // Extract direct path from a WhatsApp media URL.
@@ -1085,7 +1214,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.ReplyToSender)
+		success, message := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath, req.ReplyTo, req.ReplyToSender)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -1212,7 +1341,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		server := &http.Server{
 			Handler:      mux,
 			ReadTimeout:  10 * time.Second,
-			WriteTimeout: 30 * time.Second,
+			// Covers the upload to WhatsApp, not only writing the answer.
+			WriteTimeout: 5 * time.Minute,
 			IdleTimeout:  120 * time.Second,
 		}
 		if err := server.Serve(listener); err != nil {
