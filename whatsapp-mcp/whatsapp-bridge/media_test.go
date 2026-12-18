@@ -143,3 +143,35 @@ func TestAReplyCarriesTheMessageItQuotes(t *testing.T) {
 		t.Errorf("another chat was shown %q", got.GetConversation())
 	}
 }
+
+// WhatsApp never echoes a sent file back, and a reply to one brings only its id.
+func TestASentFileCanBeRepliedTo(t *testing.T) {
+	t.Setenv("MESSAGES_DB_PATH", filepath.Join(t.TempDir(), "messages.db"))
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now()
+	if err := store.StoreChat("1@lid", "Sam", now); err != nil {
+		t.Fatal(err)
+	}
+	video := &waProto.Message{VideoMessage: &waProto.VideoMessage{
+		Caption: proto.String("_*(Hem)*_ Done."), URL: proto.String("u"), DirectPath: proto.String("/d"),
+		MediaKey: []byte("k"), FileSHA256: []byte("s"), FileEncSHA256: []byte("e"), FileLength: proto.Uint64(9),
+	}}
+	for _, chat := range []string{"1@lid", "new@lid"} { // the second has never been seen
+		if err := store.storeSentMedia("S-"+chat, chat, "1", now, video); err != nil {
+			t.Fatal(err)
+		}
+		kind, _, url, path, key, sha, enc, length, err := store.GetMediaInfo("S-"+chat, chat)
+		if err != nil || kind != "video" || url != "u" || path != "/d" || string(key) != "k" ||
+			string(sha) != "s" || string(enc) != "e" || length != 9 {
+			t.Errorf("%s: stored %q %q %q %d, %v", chat, kind, url, path, length, err)
+		}
+	}
+	var name string
+	if err := store.db.QueryRow("SELECT name FROM chats WHERE jid = '1@lid'").Scan(&name); err != nil || name != "Sam" {
+		t.Errorf("the chat is now called %q, %v", name, err)
+	}
+}

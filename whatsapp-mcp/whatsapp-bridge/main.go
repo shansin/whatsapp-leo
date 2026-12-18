@@ -476,6 +476,23 @@ func (store *MessageStore) quotedMessage(id string, chatJIDs ...string) *waProto
 	return &waProto.Message{Conversation: proto.String("")}
 }
 
+// storeSentMedia keeps a file this bridge sent, so that a reply to it can find it.
+//
+// WhatsApp does not echo a message back to the device that sent it, and a reply
+// carries only the id of a file, so without this a reply to one leads nowhere.
+// Text needs none of it: a reply brings the words along.
+func (store *MessageStore) storeSentMedia(id, chatJID, sender string, at time.Time, msg *waProto.Message) error {
+	// Never StoreChat, which would replace the chat's name.
+	if _, err := store.db.Exec(
+		"INSERT OR IGNORE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)", chatJID, chatJID, at,
+	); err != nil {
+		return err
+	}
+	mediaType, filename, url, directPath, mediaKey, sha, encSHA, length := extractMediaInfo(msg)
+	return store.StoreMessage(id, chatJID, sender, extractTextContent(msg), at, true,
+		mediaType, filename, url, directPath, mediaKey, sha, encSHA, length)
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string, replyTo string, replyToSender string) (bool, string) {
 	if !client.IsConnected() {
@@ -643,10 +660,21 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	sent, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
+	}
+
+	if mediaPath != "" {
+		// The id the chat is known by here, not the number it was resolved to.
+		chatJID := recipient
+		if !strings.Contains(chatJID, "@") {
+			chatJID = recipientJID.String()
+		}
+		if err := messageStore.storeSentMedia(sent.ID, chatJID, client.Store.ID.User, sent.Timestamp, msg); err != nil {
+			fmt.Printf("[WARN] Sent, but could not be stored: %v\n", err)
+		}
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
